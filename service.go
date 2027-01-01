@@ -111,17 +111,29 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 
 	// The cached connection owns the first packet until it is consumed or closed.
 	// Do not release it again after asynchronous handlers take ownership.
-	session := session.NewServerSession(bufio.NewCachedConn(conn, b), func(stream *session.Stream) {
-		destination, err := M.SocksaddrSerializer.ReadAddrPort(stream)
-		if err != nil {
-			s.logger.ErrorContext(ctx, "ReadAddrPort:", err)
+	serving := session.NewServerSession(bufio.NewCachedConn(conn, b), func(stream *session.Stream) {
+		destination, readErr := M.SocksaddrSerializer.ReadAddrPort(stream)
+		if readErr != nil {
+			if !E.IsClosedOrCanceled(readErr) {
+				s.logger.ErrorContext(ctx, E.Cause(readErr, "anytls: read destination"))
+			}
+			_ = stream.Close()
 			return
 		}
 
-		s.handler.NewConnectionEx(ctx, stream, source, destination, onClose)
+		s.handler.NewConnectionEx(ctx, stream, source, destination, nil)
 	}, &s.padding, s.logger)
-	session.Run()
-	session.Close()
+	err = serving.RunServer()
+	if err != nil {
+		if E.IsClosedOrCanceled(err) {
+			err = nil
+		} else {
+			s.logger.DebugContext(ctx, E.Cause(err, "anytls: session closed"))
+		}
+	}
+	if onClose != nil {
+		onClose(err)
+	}
 	return nil
 }
 

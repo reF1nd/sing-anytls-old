@@ -28,6 +28,7 @@ type Session struct {
 
 	dieOnce sync.Once
 	die     chan struct{}
+	closed  chan struct{}
 	dieHook func()
 
 	synDone     func()
@@ -40,7 +41,7 @@ type Session struct {
 	padding    *atomic.TypedValue[*padding.PaddingFactory]
 	logger     logger.Logger
 
-	peerVersion byte
+	peerVersion atomic.Uint32
 
 	// client
 	isClient       bool
@@ -68,6 +69,7 @@ func NewClientSessionWithClientMetadata(conn net.Conn, _padding *atomic.TypedVal
 		clientMetadata: clientMetadata,
 	}
 	s.die = make(chan struct{})
+	s.closed = make(chan struct{})
 	s.streams = make(map[uint32]*Stream)
 	return s
 }
@@ -80,13 +82,14 @@ func NewServerSession(conn net.Conn, onNewStream func(stream *Stream), _padding 
 		logger:      logger,
 	}
 	s.die = make(chan struct{})
+	s.closed = make(chan struct{})
 	s.streams = make(map[uint32]*Stream)
 	return s
 }
 
 func (s *Session) Run() {
 	if !s.isClient {
-		s.recvLoop()
+		_ = s.RunServer()
 		return
 	}
 
@@ -101,6 +104,14 @@ func (s *Session) Run() {
 	s.writeControlFrame(f)
 
 	go s.recvLoop()
+}
+
+// RunServer executes the server receive loop and waits until the underlying
+// session close completes before returning the loop error.
+func (s *Session) RunServer() error {
+	err := s.recvLoop()
+	<-s.closed
+	return err
 }
 
 // IsClosed does a safe check to see if we have shutdown
@@ -122,6 +133,7 @@ func (s *Session) Close() error {
 		once = true
 	})
 	if once {
+		defer close(s.closed)
 		if s.dieHook != nil {
 			s.dieHook()
 			s.dieHook = nil
@@ -147,7 +159,7 @@ func (s *Session) OpenStream() (*Stream, error) {
 	sid := s.streamId.Add(1)
 	stream := newStream(sid, s)
 
-	if sid >= 2 && s.peerVersion >= 2 {
+	if sid >= 2 && s.peerVersion.Load() >= 2 {
 		s.synDoneLock.Lock()
 		if s.synDone != nil {
 			s.synDone()
@@ -218,6 +230,10 @@ func (s *Session) recvLoop() error {
 					return nil
 				}
 				s.streamLock.Lock()
+				if s.IsClosed() {
+					s.streamLock.Unlock()
+					return io.ErrClosedPipe
+				}
 				if _, ok := s.streams[sid]; !ok {
 					stream := newStream(sid, s)
 					s.streams[sid] = stream
@@ -291,7 +307,7 @@ func (s *Session) recvLoop() error {
 						}
 						// check client's version
 						if v, err := strconv.Atoi(m["v"]); err == nil && v >= 2 {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(v))
 							// send cmdServerSettings
 							f := newFrame(cmdServerSettings, 0)
 							f.data = util.StringMap{
@@ -352,7 +368,7 @@ func (s *Session) recvLoop() error {
 						// check server's version
 						m := util.StringMapFromBytes(buffer)
 						if v, err := strconv.Atoi(m["v"]); err == nil {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(v))
 						}
 					}
 					buf.Put(buffer)
